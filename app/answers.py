@@ -3,7 +3,7 @@
 import re
 
 from config.constants import PROFILE_DIR, PROFILE_FILE
-from forms import IGNORED_FIELDS, application_url
+from forms import application_url, fillable
 from get_jobs import Job
 from utils.storage import save_json
 
@@ -91,11 +91,7 @@ def prepare(job: Job, profile: dict, questions: list[dict]) -> dict:
     """Answer every question on the job's form. Status is 'ready', or 'needs_input' if a required one is blank."""
     answers, unanswered = [], []
     for question in questions:
-        values = {
-            field["name"]: answer_field(field, question["label"], profile)
-            for field in question["fields"]
-            if field["name"] not in IGNORED_FIELDS and field["type"] != "input_hidden"
-        }
+        values = {f["name"]: answer_field(f, question["label"], profile) for f in question["fields"] if fillable(f)}
         filled = {name: value for name, value in values.items() if value}
         if filled:
             answers.append({"label": question["label"], "values": filled})

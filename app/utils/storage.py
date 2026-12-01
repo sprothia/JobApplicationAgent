@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 
 from config.constants import APPLICATIONS_FILE, SUBMITTED_FILE
 
+
 def load_json(path, default):
     if not os.path.exists(path):
         return default
@@ -16,6 +17,7 @@ def load_json(path, default):
 def save_json(path, data):
     with open(path, "w") as f:
         json.dump(data, f, indent=2)
+        f.write("\n")
 
 
 OPEN_STATUSES = ("ready", "needs_input")  # jobs still to apply to

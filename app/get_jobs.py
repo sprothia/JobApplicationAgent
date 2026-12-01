@@ -1,7 +1,5 @@
 """Find matching jobs from three sources: Greenhouse, Ashby, and YC startups in SF."""
 
-import json
-import os
 import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -9,6 +7,7 @@ from urllib.parse import urlparse
 
 import requests
 from utils import http_client
+from utils.storage import load_json, save_json
 from config.constants import (
     ASHBY_URL,
     GREENHOUSE_URL,
@@ -38,85 +37,50 @@ class Job:
 
 def load_settings() -> dict:
     """The companies to track (read every run, since the agent can change them)."""
-    with open(SETTINGS_FILE) as f:
-        return json.load(f)
+    return load_json(SETTINGS_FILE, None)
 
 
 def save_settings(settings: dict):
-    with open(SETTINGS_FILE, "w") as f:
-        json.dump(settings, f, indent=2)
-        f.write("\n")
+    save_json(SETTINGS_FILE, settings)
 
 
 # Boards that failed to load in the last get_jobs() run. Their jobs are missing from the results
-# but probably still posted, so apply.py doesn't mark them closed.
+# but probably still posted, so check_for_new_jobs doesn't mark them closed.
 failed_boards: set[str] = set()
 
-
-# Source 1
-def fetch_greenhouse(company: str, token: str) -> list[Job]:
-    try:
-        response = http_client.get(GREENHOUSE_URL.format(token=token))
-    except requests.RequestException as e:
-        print(f"Warning: failed to fetch {company} ({token}): {e}")
-        failed_boards.add(token)
-        return []
-
-    return [
-        Job(
-            id=str(job["id"]),
-            company=company,
-            title=job["title"],
-            location=job["location"]["name"],
-            url=job["absolute_url"],
-            posted_date=job.get("first_published", ""),
-            source="greenhouse",
-            board_token=token,
-        )
-        for job in response.json()["jobs"]
-    ]
-
-
-# Source 2
-def fetch_ashby(company: str, token: str) -> list[Job]:
-    try:
-        response = http_client.get(ASHBY_URL.format(token=token))
-    except requests.RequestException as e:
-        print(f"Warning: failed to fetch {company} ({token}): {e}")
-        failed_boards.add(token)
-        return []
-
-    return [
-        Job(
-            id=job["id"],
-            company=company,
-            title=job["title"],
-            location=job.get("location", ""),
-            url=job["jobUrl"],
-            posted_date=job.get("publishedAt", ""),
-            source="ashby",
-            board_token=token,
-        )
-        for job in response.json()["jobs"]
-    ]
-
-
-FETCHERS = {"greenhouse": fetch_greenhouse, "ashby": fetch_ashby}
 PLATFORM_URLS = {"ashby": ASHBY_URL, "greenhouse": GREENHOUSE_URL}
+
+
+# Sources 1 and 2: a company's Greenhouse or Ashby job board.
+def fetch_board(platform: str, company: str, token: str) -> list[Job]:
+    try:
+        response = http_client.get(PLATFORM_URLS[platform].format(token=token))
+    except requests.RequestException as e:
+        print(f"Warning: failed to fetch {company} ({token}): {e}")
+        failed_boards.add(token)
+        return []
+
+    if platform == "greenhouse":
+        return [
+            Job(str(job["id"]), company, job["title"], job["location"]["name"], job["absolute_url"],
+                job.get("first_published", ""), platform, token)
+            for job in response.json()["jobs"]
+        ]
+    return [
+        Job(job["id"], company, job["title"], job.get("location", ""), job["jobUrl"],
+            job.get("publishedAt", ""), platform, token)
+        for job in response.json()["jobs"]
+    ]
 
 
 # Source 3: YC startups in SF. Their boards are on Greenhouse or Ashby too, but we don't know
 # their board names, so discover_yc_boards() finds them once and saves them to YC_BOARDS_FILE.
 def fetch_yc() -> list[Job]:
-    if not os.path.exists(YC_BOARDS_FILE):
+    boards = load_json(YC_BOARDS_FILE, None)
+    if boards is None:
         print(f"Warning: {YC_BOARDS_FILE} not found; ask the agent to refresh YC startups")
         return []
-    with open(YC_BOARDS_FILE) as f:
-        boards = json.load(f)
-    jobs = []
-    for board in boards:
-        jobs.extend(FETCHERS[board["platform"]](board["company"], board["token"]))
-    return jobs
+    return [job for board in boards for job in fetch_board(board["platform"], board["company"], board["token"])]
 
 
 def normalize(text: str) -> str:
@@ -165,7 +129,7 @@ def discover_yc_boards() -> dict:
     already_tracked = {*settings["greenhouse"].values(), *settings["ashby"].values()}
     companies = [
         c
-        for c in requests.get(YC_URL, timeout=60).json()
+        for c in http_client.get(YC_URL, timeout=60).json()
         if YC_LOCATION in (c.get("all_locations") or "")
         and (c.get("team_size") or 0) <= YC_MAX_TEAM_SIZE
         and not already_tracked.intersection(candidate_tokens(c))
@@ -177,12 +141,8 @@ def discover_yc_boards() -> dict:
     # Two YC companies can share a name (e.g. "Conduit") and match the same board; keep it once.
     boards = list({(b["platform"], b["token"]): b for b in found}.values())
 
-    old = set()
-    if os.path.exists(YC_BOARDS_FILE):
-        with open(YC_BOARDS_FILE) as f:
-            old = {b["company"] for b in json.load(f)}
-    with open(YC_BOARDS_FILE, "w") as f:
-        json.dump(boards, f, indent=2)
+    old = {b["company"] for b in load_json(YC_BOARDS_FILE, [])}
+    save_json(YC_BOARDS_FILE, boards)
     names = {b["company"] for b in boards}
     return {
         "checked": len(companies),
@@ -193,10 +153,13 @@ def discover_yc_boards() -> dict:
 
 
 # Filters
+def mentions_any(text: str, words: list[str]) -> bool:
+    """Whole words, case-insensitive, so "UK" or "SF" doesn't match inside another word."""
+    return any(re.search(rf"\b{re.escape(word)}\b", text, re.IGNORECASE) for word in words)
+
+
 def is_outside_us(job: Job) -> bool:
-    # Whole words, so "uk" doesn't match inside another word.
-    location = job.location.lower()
-    return any(re.search(rf"\b{re.escape(k)}\b", location) for k in NON_US_LOCATION_KEYWORDS)
+    return mentions_any(job.location, NON_US_LOCATION_KEYWORDS)
 
 
 def has_role(job: Job) -> bool:
@@ -222,10 +185,9 @@ def get_jobs() -> list[Job]:
     failed_boards.clear()
     settings = load_settings()
     jobs = []
-    for company, token in settings["greenhouse"].items():
-        jobs.extend(job for job in fetch_greenhouse(company, token) if is_relevant(job))
-    for company, token in settings["ashby"].items():
-        jobs.extend(job for job in fetch_ashby(company, token) if is_relevant(job))
+    for platform in ("greenhouse", "ashby"):
+        for company, token in settings[platform].items():
+            jobs.extend(job for job in fetch_board(platform, company, token) if is_relevant(job))
     jobs.extend(job for job in fetch_yc() if is_startup_relevant(job))
     ignored = {name.lower() for name in settings["ignored_companies"]}
     return [job for job in jobs if not is_outside_us(job) and job.company.lower() not in ignored]

@@ -9,8 +9,9 @@ from playwright.sync_api import Page, sync_playwright
 
 from answers import pick_option, remember_answer, resume_file
 from config.constants import APPLICATIONS_FILE
-from forms import BROWSER_ONLY_TYPES, IGNORED_FIELDS
+from forms import BROWSER_ONLY_TYPES, fillable
 from utils.storage import load_json, record_jobs
+
 
 def field_locator(page: Page, name: str):
     # The form's element ids match the API's field names, except the location search box.
@@ -77,36 +78,18 @@ def fill_education(page: Page, education: dict) -> list[str]:
     return blank
 
 
-def fill_form(page: Page, app: dict, profile: dict) -> list[str]:
-    """Fill every prepared answer. Returns labels of fields that couldn't be filled."""
-    resume_path = resume_file(profile)
-    failed = []
-
-    # The phone's country dropdown isn't in the questions API either.
-    if field_locator(page, "country").count():
-        try:
-            choose_option(page, "country", profile["basics"].get("phone_country", ""))
-        except PlaywrightError:
-            failed.append("Phone country")
-
-    for answer in app["answers"]:
-        for name, value in answer["values"].items():
-            try:
-                box = field_locator(page, name)
-                if not box.count():
-                    raise PlaywrightError("field not found on page")
-                if name == "resume":
-                    box.set_input_files(resume_path)
-                elif name == "location":
-                    fill_location(page, value)
-                elif box.get_attribute("role") == "combobox":
-                    choose_option(page, name, value)
-                else:
-                    box.fill(value)
-            except PlaywrightError:
-                failed.append(answer["label"])
-
-    return failed + fill_education(page, profile.get("education", {}))
+def fill_greenhouse_field(page: Page, name: str, value: str, resume_path: str):
+    box = field_locator(page, name)
+    if not box.count():
+        raise PlaywrightError("field not found on page")
+    if name == "resume":
+        box.set_input_files(resume_path)
+    elif name == "location":
+        fill_location(page, value)
+    elif box.get_attribute("role") == "combobox":
+        choose_option(page, name, value)
+    else:
+        box.fill(value)
 
 
 def ashby_container(page: Page, path: str, label: str):
@@ -132,7 +115,10 @@ def ashby_date(value: str) -> str:
     raise PlaywrightError(f"can't read date {value!r}")
 
 
-def fill_ashby_field(page: Page, box, field_type: str, path: str, value: str, resume_path: str):
+def fill_ashby_field(page: Page, path: str, label: str, field_type: str, value: str, resume_path: str):
+    box = ashby_container(page, path, label)
+    if not box.count():
+        raise PlaywrightError("field not found on page")
     if field_type == "File":
         box.locator("input[type=file]").set_input_files(resume_path)
     elif field_type == "Boolean":  # Yes/No buttons
@@ -159,20 +145,36 @@ def fill_ashby_field(page: Page, box, field_type: str, path: str, value: str, re
         box.locator(f"[id='{path}']").fill(value)
 
 
-def fill_ashby_form(page: Page, app: dict, profile: dict) -> list[str]:
-    """Fill every prepared answer on an Ashby form. Returns labels of fields that couldn't be filled."""
+def fill_field(page: Page, is_ashby: bool, name: str, label: str, field_type: str, value: str, resume_path: str):
+    """Fill one answer on the page. Raises PlaywrightError if it can't."""
+    if is_ashby:
+        fill_ashby_field(page, name, label, field_type, value, resume_path)
+    else:
+        fill_greenhouse_field(page, name, value, resume_path)
+
+
+def fill_form(page: Page, app: dict, profile: dict, is_ashby: bool) -> list[str]:
+    """Fill every prepared answer. Returns labels of fields that couldn't be filled."""
     resume_path = resume_file(profile)
-    types = {f["name"]: f["type"] for q in app["questions"] for f in q["fields"]}
+    types = {f["name"]: f["type"] for q in app.get("questions", []) for f in q["fields"]}
     failed = []
+
+    # Greenhouse's phone country dropdown isn't in the questions API.
+    if not is_ashby and field_locator(page, "country").count():
+        try:
+            choose_option(page, "country", profile["basics"].get("phone_country", ""))
+        except PlaywrightError:
+            failed.append("Phone country")
+
     for answer in app["answers"]:
-        for path, value in answer["values"].items():
+        for name, value in answer["values"].items():
             try:
-                box = ashby_container(page, path, answer["label"])
-                if not box.count():
-                    raise PlaywrightError("field not found on page")
-                fill_ashby_field(page, box, types.get(path, "String"), path, value, resume_path)
+                fill_field(page, is_ashby, name, answer["label"], types.get(name, "String"), value, resume_path)
             except PlaywrightError:
                 failed.append(answer["label"])
+
+    if not is_ashby:  # nor is its education section
+        failed += fill_education(page, profile.get("education", {}))
     return failed
 
 
@@ -194,10 +196,7 @@ def ask_user(page: Page, app: dict, profile: dict, is_ashby: bool, ask, tell) ->
     left = []
     asked = 0
     for label in app["unanswered"]:
-        fields = [
-            f for f in questions.get(label, {}).get("fields", [])
-            if f["name"] not in IGNORED_FIELDS and f["type"] != "input_hidden"
-        ]
+        fields = [f for f in questions.get(label, {}).get("fields", []) if fillable(f)]
         if not fields or fields[0]["type"] in BROWSER_ONLY_TYPES:
             left.append(label)
             continue
@@ -205,7 +204,7 @@ def ask_user(page: Page, app: dict, profile: dict, is_ashby: bool, ask, tell) ->
         options = field["options"] or (["Yes", "No"] if field["type"] == "Boolean" else [])
 
         asked += 1
-        question = f"Q{asked}. " + textwrap.shorten(" ".join(label.split()), 300, placeholder="...") + "\n"
+        question = f"Q{asked}. " + textwrap.shorten(label, 300, placeholder="...") + "\n"
         question += "".join(f"  {i}. {option}\n" for i, option in enumerate(options, 1))
         question += "Reply with " + ("a number" if options else "your answer") + " (blank = do it in the browser)"
         reply = ask(question).strip()
@@ -222,12 +221,7 @@ def ask_user(page: Page, app: dict, profile: dict, is_ashby: bool, ask, tell) ->
             value = reply
 
         try:
-            if is_ashby:
-                fill_ashby_field(page, ashby_container(page, field["name"], label), field["type"], field["name"], value, resume_path)
-            elif field_locator(page, field["name"]).get_attribute("role") == "combobox":
-                choose_option(page, field["name"], value)
-            else:
-                field_locator(page, field["name"]).fill(value)
+            fill_field(page, is_ashby, field["name"], label, field["type"], value, resume_path)
         except PlaywrightError:
             tell("Couldn't fill that in on the page, so leaving it for the browser.")
             left.append(label)
@@ -264,14 +258,14 @@ def fill_jobs(profile: dict, job_ids: list[str], ask, tell) -> list[dict]:
                     page.wait_for_load_state("networkidle", timeout=10000)
                 except PlaywrightError:
                     pass  # some pages never go fully idle; fill anyway
-                failed = fill_ashby_form(page, app, profile) if is_ashby else fill_form(page, app, profile)
+                failed = fill_form(page, app, profile, is_ashby)
 
                 if app["unanswered"]:
                     tell(f"{len(app['unanswered'])} question(s) need your answer:")
                 left = ask_user(page, app, profile, is_ashby, ask, tell) + failed
                 if left:
                     tell("Do these in the browser:\n" + "\n".join(
-                        "  - " + textwrap.shorten(" ".join(label.split()), 100, placeholder="...") for label in left
+                        "  - " + textwrap.shorten(label, 100, placeholder="...") for label in left
                     ))
                 else:
                     tell("Everything is filled in.")

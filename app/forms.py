@@ -25,8 +25,21 @@ query ApiJobPosting($organizationHostedJobsPageName: String!, $jobPostingId: Str
 IGNORED_FIELDS = {"resume_text", "cover_letter_text", "latitude", "longitude"}
 
 
-# Field types the user answers in the browser rather than the terminal (essays, uploads).
+# Field types the user answers in the browser rather than in chat (essays, uploads).
 BROWSER_ONLY_TYPES = {"textarea", "LongText", "input_file", "File", "EducationHistory"}
+
+
+def fillable(field: dict) -> bool:
+    return field["name"] not in IGNORED_FIELDS and field["type"] != "input_hidden"
+
+
+def question(label: str, required: bool, fields: list[dict]) -> dict:
+    """The shape every question is saved in, for both Greenhouse and Ashby."""
+    return {"label": label, "required": required, "fields": fields}
+
+
+def field(name: str, field_type: str, options: list[str]) -> dict:
+    return {"name": name, "type": field_type, "options": options}
 
 
 def fetch_questions(job: Job) -> list[dict]:
@@ -38,45 +51,25 @@ def fetch_questions(job: Job) -> list[dict]:
         questions.extend(section["questions"])
 
     normalized = [
-        {
-            "label": q["label"],
-            "required": q["required"],
-            "fields": [
-                {"name": f["name"], "type": f["type"], "options": [o["label"] for o in f.get("values", [])]}
-                for f in q["fields"]
-            ],
-        }
+        question(q["label"], q["required"], [
+            field(f["name"], f["type"], [o["label"] for o in f.get("values", [])]) for f in q["fields"]
+        ])
         for q in questions
     ]
 
     # The page asks "Are you Hispanic/Latino?" before showing the Race dropdown, but the API leaves it out.
     for q in normalized:
         if any(f["name"] == "race" for f in q["fields"]):
-            q["fields"].insert(
-                0,
-                {
-                    "name": "hispanic_ethnicity",
-                    "type": "multi_value_single_select",
-                    "options": ["Yes", "No", "Decline To Self Identify"],
-                },
-            )
+            q["fields"].insert(0, field(
+                "hispanic_ethnicity", "multi_value_single_select", ["Yes", "No", "Decline To Self Identify"]
+            ))
 
     # Newer demographic survey: each question is a single field with answer_options,
     # and its element id on the page is the question's id.
     for q in (data.get("demographic_questions") or {}).get("questions", []):
-        normalized.append(
-            {
-                "label": q["label"],
-                "required": q["required"],
-                "fields": [
-                    {
-                        "name": str(q["id"]),
-                        "type": q["type"],
-                        "options": [o["label"] for o in q["answer_options"]],
-                    }
-                ],
-            }
-        )
+        normalized.append(question(q["label"], q["required"], [
+            field(str(q["id"]), q["type"], [o["label"] for o in q["answer_options"]])
+        ]))
     return normalized
 
 
@@ -98,22 +91,12 @@ def fetch_ashby_questions(job: Job) -> list[dict]:
     for form in filter(None, forms):
         for section in form["sections"]:
             for entry in section["fieldEntries"]:
-                field = entry["field"]
-                if entry.get("isHidden") or field.get("isHidden"):
+                f = entry["field"]
+                if entry.get("isHidden") or f.get("isHidden"):
                     continue
-                questions.append(
-                    {
-                        "label": field["title"],
-                        "required": entry["isRequired"],
-                        "fields": [
-                            {
-                                "name": field["path"],
-                                "type": field["type"],
-                                "options": [v["label"] for v in field.get("selectableValues") or []],
-                            }
-                        ],
-                    }
-                )
+                questions.append(question(f["title"], entry["isRequired"], [
+                    field(f["path"], f["type"], [v["label"] for v in f.get("selectableValues") or []])
+                ]))
     return questions
 
 

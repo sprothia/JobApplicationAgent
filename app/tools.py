@@ -1,6 +1,5 @@
 """The agent's tools. Each takes options and returns data for the agent to read."""
 
-import json
 import re
 import time
 from collections import Counter
@@ -19,6 +18,8 @@ from get_jobs import (
     failed_boards,
     get_jobs,
     load_settings,
+    mentions_any,
+    normalize,
     save_settings,
 )
 from utils.storage import OPEN_STATUSES, load_json, record_jobs, save_json
@@ -46,11 +47,6 @@ def summarize(job_id: str, app: dict) -> dict:
         "posted_date": app.get("posted_date", ""),
         "url": app["url"],
     }
-
-
-def mentions_any(location: str, places: list[str]) -> bool:
-    """Whole words, case-insensitive, so "SF" doesn't match inside another word."""
-    return any(re.search(rf"\b{re.escape(place)}\b", location, re.IGNORECASE) for place in places)
 
 
 def posted_since(posted_date: str, days: int) -> bool:
@@ -222,29 +218,31 @@ def apply_to_jobs(job_ids: list[str]) -> list[dict]:
     return results
 
 
+def mark_jobs(job_ids: list[str], status: str, message: str) -> str:
+    marked = record_jobs(job_ids, status)
+    not_open = sorted(set(job_ids) - set(marked))
+    return message.format(len(marked)) + (f" Not open job ids: {not_open}" if not_open else "")
+
+
 def skip_jobs(job_ids: list[str]) -> str:
     """Skip open jobs by id (ids come from search_open_jobs). Skips are permanent: they never come back,
     even on later checks. Confirm with him first if he named jobs loosely (e.g. "skip all of Lyft")."""
-    marked = record_jobs(job_ids, "skipped")
-    return f"Skipped {len(marked)} job(s)." + (f" Not open job ids: {sorted(set(job_ids) - set(marked))}" if len(marked) < len(job_ids) else "")
+    return mark_jobs(job_ids, "skipped", "Skipped {} job(s).")
 
 
 def mark_submitted(job_ids: list[str]) -> str:
     """Record open jobs as applied to, for jobs he applied to some other way (e.g. on the company's site).
     Ids come from search_open_jobs. They move to his submitted list."""
-    marked = record_jobs(job_ids, "submitted")
-    return f"Marked {len(marked)} job(s) as submitted." + (f" Not open job ids: {sorted(set(job_ids) - set(marked))}" if len(marked) < len(job_ids) else "")
+    return mark_jobs(job_ids, "submitted", "Marked {} job(s) as submitted.")
 
 
 def list_companies() -> dict:
     """The companies being tracked: hand-picked ones by platform, how many YC startups, and ignored ones."""
     settings = load_settings()
-    with open(YC_BOARDS_FILE) as f:
-        yc = json.load(f)
     return {
         "greenhouse": sorted(settings["greenhouse"]),
         "ashby": sorted(settings["ashby"]),
-        "yc_startups": len(yc),
+        "yc_startups": len(load_json(YC_BOARDS_FILE, [])),
         "ignored": settings["ignored_companies"],
     }
 
@@ -256,8 +254,8 @@ def add_company(name: str, board_token: str | None = None) -> str:
     check_for_new_jobs.
     """
     settings = load_settings()
-    simple = re.sub(r"[^a-z0-9]", "", name.lower())
-    tokens = [board_token] if board_token else list(dict.fromkeys([simple, re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")]))
+    dashed = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+    tokens = [board_token] if board_token else list(dict.fromkeys([normalize(name), dashed]))
     for token in tokens:
         for platform in PLATFORM_URLS:
             jobs = board_jobs(platform, token)
@@ -281,3 +279,18 @@ def remove_company(name: str) -> str:
         settings["ignored_companies"].append(name)
     save_settings(settings)
     return f"Stopped tracking {name}" + (f" (removed from {', '.join(removed)})." if removed else " (it will be ignored if it shows up, e.g. as a YC startup).")
+
+
+# Every tool the agent can use (agent.py hands these to Claude).
+TOOLS = [
+    search_open_jobs,
+    check_for_new_jobs,
+    apply_to_jobs,
+    skip_jobs,
+    mark_submitted,
+    list_submitted,
+    list_companies,
+    add_company,
+    remove_company,
+    refresh_yc_startups,
+]

@@ -11,18 +11,7 @@ from langchain.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
 
 from config.constants import ROOT
-from tools import (
-    add_company,
-    apply_to_jobs,
-    check_for_new_jobs,
-    list_companies,
-    list_submitted,
-    mark_submitted,
-    refresh_yc_startups,
-    remove_company,
-    search_open_jobs,
-    skip_jobs,
-)
+from tools import TOOLS
 
 load_dotenv(ROOT / ".env", override=True)  # .env wins over an old key set in the shell
 
@@ -49,21 +38,7 @@ Rules:
 
 agent = create_agent(
     MODEL,
-    tools=[
-        tool(f)
-        for f in (
-            search_open_jobs,
-            check_for_new_jobs,
-            apply_to_jobs,
-            skip_jobs,
-            mark_submitted,
-            list_submitted,
-            list_companies,
-            add_company,
-            remove_company,
-            refresh_yc_startups,
-        )
-    ],
+    tools=[tool(f) for f in TOOLS],
     system_prompt=SYSTEM_PROMPT,
     checkpointer=InMemorySaver(),  # remembers earlier messages in this chat
 )
@@ -88,12 +63,10 @@ def main():
             print(f"\nError: {e}\n")
             continue
 
-        # Show which tools the agent called this turn, then its reply.
-        for msg in reversed(result["messages"]):
-            if msg.type == "human":
-                break
-        turn = result["messages"][result["messages"].index(msg) + 1 :]
-        for m in turn:
+        # Show which tools the agent called this turn (everything after his last message), then its reply.
+        messages = result["messages"]
+        turn_start = max(i for i, m in enumerate(messages) if m.type == "human")
+        for m in messages[turn_start:]:
             for call in getattr(m, "tool_calls", None) or []:
                 print(f"  → {call['name']}({', '.join(f'{k}={v!r}' for k, v in call['args'].items())})")
         print(f"\nAgent: {result['messages'][-1].text}\n")
