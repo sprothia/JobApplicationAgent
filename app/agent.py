@@ -114,9 +114,45 @@ def confirm(pending: list) -> dict:
     return answers
 
 
+HELP = """
+Job agent: finds new grad SWE, Forward Deployed and AI Engineering jobs at the companies you track
+(hand-picked Greenhouse/Ashby companies + YC startups in SF), and fills in the applications for you.
+Just type what you want in plain English. Things it can do, with example messages:
+
+  Find jobs
+    search_open_jobs      "show me 10 forward deployed jobs in SF"
+                          "AI engineer jobs posted this week, no remote"
+                          "what's ready to apply to at OpenAI?"
+                          Instant. Searches jobs saved by the last check (role, company, location,
+                          date, ready / needs input, new only).
+    check_for_new_jobs    "check for new jobs"
+                          Goes to every job board for new postings and closes taken-down ones. 1-2 min.
+
+  Apply
+    apply_to_jobs         "apply to the first two"   "apply to the Middesk job"
+                          Opens each form in a browser and fills it in. Asks you here about anything
+                          your profile can't answer. You review and click Submit yourself, then type
+                          y (submitted), s (skip) or q (stop).
+
+  Keep track
+    skip_jobs             "skip the Harper job"       permanent, asks you to confirm
+    mark_submitted        "I applied to Vori on their site"   asks you to confirm
+    list_submitted        "what have I applied to this week?"
+
+  Companies
+    list_companies        "which companies am I tracking?"
+    add_company           "start tracking Notion"
+    remove_company        "stop tracking Lyft"        asks you to confirm
+    refresh_yc_startups   "look for new YC startups"  several minutes, about once a week
+
+Tips: run "check for new jobs" every few days, then search. You can refer back to earlier results
+("skip the second one"). Type help to see this again, q to quit.
+"""
+
+
 def main():
     config = {"configurable": {"thread_id": "terminal"}}
-    print("Job agent. Type a message, or 'q' to quit.\n")
+    print(HELP)
     while True:
         try:
             message = input("You: ").strip()
@@ -124,6 +160,9 @@ def main():
             break
         if message.lower() in ("q", "quit", "exit"):
             break
+        if message.lower() in ("help", "?"):
+            print(HELP)
+            continue
         if not message:
             continue
 
