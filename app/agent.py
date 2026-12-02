@@ -7,15 +7,25 @@ Needs ANTHROPIC_API_KEY in .env.
 
 from dotenv import load_dotenv
 from langchain.agents import create_agent
+from langchain.agents.middleware import (
+    ClearToolUsesEdit,
+    ContextEditingMiddleware,
+    HumanInTheLoopMiddleware,
+    SummarizationMiddleware,
+    ToolErrorMiddleware,
+)
 from langchain.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.types import Command
 
-from config.constants import ROOT
+from config.constants import APPLICATIONS_FILE, ROOT
 from tools import TOOLS
+from utils.storage import load_json
 
 load_dotenv(ROOT / ".env", override=True)  # .env wins over an old key set in the shell
 
 MODEL = "anthropic:claude-sonnet-5-5"
+SUMMARY_MODEL = "anthropic:claude-haiku-5-5"  # cheaper model for condensing old messages
 
 SYSTEM_PROMPT = """You help Siddharth Prothia, a UC Santa Cruz CS student graduating March 2027, find and apply to
 new grad jobs in Software Engineering, Forward Deployed Engineering, and AI Engineering. He's picky:
@@ -34,14 +44,74 @@ Rules:
 - To apply, find the job ids with search_open_jobs, then call apply_to_jobs once with all of them. It asks him
   any missing questions itself. He always clicks Submit; never say you submitted anything.
 - skip_jobs and mark_submitted also take ids from search_open_jobs. Skips are permanent.
+- skip_jobs, mark_submitted and remove_company ask him to confirm before they run, so don't ask him first.
+- If a tool fails, tell him briefly what went wrong. Don't retry the same call more than once.
 """
+
+
+def describe(call: dict, state, runtime) -> str:
+    """What he's asked to confirm, in words, e.g. "Skip 2 job(s): OpenAI · Software Engineer, ..."."""
+    args = call["args"]
+    if call["name"] == "remove_company":
+        return f"Stop tracking {args['name']}"
+    applications = load_json(APPLICATIONS_FILE, {})
+    jobs = [
+        f"{applications[i]['company']} · {applications[i]['title'].strip()}" if i in applications else i
+        for i in args.get("job_ids", [])
+    ]
+    action = "Skip" if call["name"] == "skip_jobs" else "Mark as submitted"
+    return f"{action} {len(jobs)} job(s):\n" + "\n".join(f"    - {job}" for job in jobs)
+
+
+def tool_error(exc: Exception, request) -> str:
+    """A tool crashed: tell the agent what happened so it can explain or try something else."""
+    return f"{request.tool_call['name']} failed: {type(exc).__name__}: {str(exc)[:300]}"
+
+
+CONFIRM = {"allowed_decisions": ["approve", "reject"], "description": describe}
 
 agent = create_agent(
     MODEL,
     tools=[tool(f) for f in TOOLS],
     system_prompt=SYSTEM_PROMPT,
     checkpointer=InMemorySaver(),  # remembers earlier messages in this chat
+    middleware=[
+        # Keep chats short: once a chat gets long, condense older messages into a summary...
+        SummarizationMiddleware(SUMMARY_MODEL, trigger=("tokens", 40_000), keep=("messages", 20)),
+        # ...and blank out old tool results (big job lists), keeping the 3 most recent.
+        ContextEditingMiddleware(edits=[ClearToolUsesEdit(trigger=20_000, keep=3)]),
+        # Confirm before permanent actions.
+        HumanInTheLoopMiddleware(
+            {"skip_jobs": CONFIRM, "mark_submitted": CONFIRM, "remove_company": CONFIRM},
+            interrupt_mode="per_call",
+        ),
+        # Recover from errors: a crashed tool becomes a message to the agent instead of ending the turn.
+        ToolErrorMiddleware(tool_error),
+    ],
 )
+
+
+def run(message, config) -> list:
+    """Send a message (or confirmation answers) and print progress live. Returns confirmations waiting on him."""
+    for update in agent.stream(message, config, stream_mode="updates"):
+        if "__interrupt__" in update:
+            return update["__interrupt__"]
+        for msg in (update.get("model") or {}).get("messages", []):
+            for call in msg.tool_calls:  # shown as soon as the agent decides, before the tool runs
+                print(f"  → {call['name']}({', '.join(f'{k}={v!r}' for k, v in call['args'].items())})", flush=True)
+            if msg.text and not msg.tool_calls:
+                print(f"\nAgent: {msg.text}\n")
+    return []
+
+
+def confirm(pending: list) -> dict:
+    """Ask him yes/no for each permanent action waiting to run."""
+    answers = {}
+    for request in pending:
+        print(f"\nConfirm: {request.value['description']}")
+        ok = input("Go ahead? (y/n): ").strip().lower() == "y"
+        answers[request.id] = {"type": "approve"} if ok else {"type": "reject", "message": "He said no."}
+    return answers
 
 
 def main():
@@ -58,18 +128,11 @@ def main():
             continue
 
         try:
-            result = agent.invoke({"messages": [{"role": "user", "content": message}]}, config)
+            pending = run({"messages": [{"role": "user", "content": message}]}, config)
+            while pending:
+                pending = run(Command(resume=confirm(pending)), config)
         except Exception as e:
             print(f"\nError: {e}\n")
-            continue
-
-        # Show which tools the agent called this turn (everything after his last message), then its reply.
-        messages = result["messages"]
-        turn_start = max(i for i, m in enumerate(messages) if m.type == "human")
-        for m in messages[turn_start:]:
-            for call in getattr(m, "tool_calls", None) or []:
-                print(f"  → {call['name']}({', '.join(f'{k}={v!r}' for k, v in call['args'].items())})")
-        print(f"\nAgent: {result['messages'][-1].text}\n")
 
 
 if __name__ == "__main__":
