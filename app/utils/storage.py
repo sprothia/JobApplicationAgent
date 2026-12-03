@@ -4,7 +4,7 @@ import json
 import os
 from datetime import datetime, timezone
 
-from config.constants import APPLICATIONS_FILE, SUBMITTED_FILE
+from config.constants import APPLICATIONS_FILE, LAST_RUN_FILE, SUBMITTED_FILE
 
 
 def load_json(path, default):
@@ -40,3 +40,10 @@ def record_jobs(job_ids: list[str], status: str) -> list[str]:
     save_json(SUBMITTED_FILE, submitted)
     save_json(APPLICATIONS_FILE, applications)
     return marked
+
+
+def record_run(tool_name: str):
+    """Save when a slow tool (check_for_new_jobs, refresh_yc_startups) last finished."""
+    runs = load_json(LAST_RUN_FILE, {})
+    runs[tool_name] = datetime.now(timezone.utc).isoformat()
+    save_json(LAST_RUN_FILE, runs)

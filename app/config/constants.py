@@ -8,6 +8,7 @@ PROFILE_FILE = PROFILE_DIR / "profile.json"
 APPLICATIONS_FILE = DATA_DIR / "applications.json"  # jobs still to apply to
 SUBMITTED_FILE = DATA_DIR / "submitted.json"  # jobs you've applied to
 YC_BOARDS_FILE = DATA_DIR / "yc_boards.json"  # YC startups' job boards
+LAST_RUN_FILE = DATA_DIR / "last_run.json"  # when the slow tools last ran, so the agent can say how fresh the data is
 
 # Companies to track live in SETTINGS_FILE so the agent can change them by chat:
 #   {"greenhouse": {name: board token}, "ashby": {name: board token}, "ignored_companies": [names]}

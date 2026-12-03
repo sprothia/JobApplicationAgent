@@ -5,6 +5,8 @@
 Needs ANTHROPIC_API_KEY in .env.
 """
 
+from datetime import datetime, timezone
+
 from dotenv import load_dotenv
 from langchain.agents import create_agent
 from langchain.agents.middleware import (
@@ -13,12 +15,14 @@ from langchain.agents.middleware import (
     HumanInTheLoopMiddleware,
     SummarizationMiddleware,
     ToolErrorMiddleware,
+    dynamic_prompt,
 )
 from langchain.tools import tool
+from langchain_anthropic.middleware import AnthropicPromptCachingMiddleware
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
-from config.constants import APPLICATIONS_FILE, ROOT
+from config.constants import APPLICATIONS_FILE, LAST_RUN_FILE, ROOT
 from tools import TOOLS
 from utils.storage import load_json
 
@@ -46,6 +50,30 @@ Rules:
 - skip_jobs and mark_submitted also take ids from search_open_jobs. Skips are permanent.
 - skip_jobs, mark_submitted and remove_company ask him to confirm before they run, so don't ask him first.
 - If a tool fails, tell him briefly what went wrong. Don't retry the same call more than once.
+- The status below says when jobs were last checked. If he's looking for jobs and the last check was more
+  than 3 days ago (or never), say so in one line and offer to run check_for_new_jobs. If YC startups were
+  refreshed more than 7 days ago, mention it once per chat at most.
+"""
+
+
+def ago(when: str | None) -> str:
+    """'Nov 8 (24 days ago)' from a saved timestamp."""
+    if not when:
+        return "never (not recorded yet)"
+    then = datetime.fromisoformat(when)
+    days = (datetime.now(timezone.utc) - then).days
+    return f"{then.astimezone():%b %-d} ({'today' if days == 0 else f'{days} days ago'})"
+
+
+@dynamic_prompt
+def prompt_with_status(request) -> str:
+    """The system prompt plus today's date and how fresh the job data is, rebuilt before every model call."""
+    runs = load_json(LAST_RUN_FILE, {})
+    return SYSTEM_PROMPT + f"""
+Status:
+- Today is {datetime.now():%A, %B %-d, %Y}.
+- Jobs last checked: {ago(runs.get("check_for_new_jobs"))}.
+- YC startups last refreshed: {ago(runs.get("refresh_yc_startups"))}.
 """
 
 
@@ -73,13 +101,17 @@ CONFIRM = {"allowed_decisions": ["approve", "reject"], "description": describe}
 agent = create_agent(
     MODEL,
     tools=[tool(f) for f in TOOLS],
-    system_prompt=SYSTEM_PROMPT,
     checkpointer=InMemorySaver(),  # remembers earlier messages in this chat
     middleware=[
+        prompt_with_status,  # system prompt + today's date and data freshness
         # Keep chats short: once a chat gets long, condense older messages into a summary...
         SummarizationMiddleware(SUMMARY_MODEL, trigger=("tokens", 40_000), keep=("messages", 20)),
         # ...and blank out old tool results (big job lists), keeping the 3 most recent.
         ContextEditingMiddleware(edits=[ClearToolUsesEdit(trigger=20_000, keep=3)]),
+        # Anthropic remembers the unchanged start of each request (tools, prompt, earlier chat) for
+        # 5 minutes, so resending it is cheaper and faster. Listed after the prompt and edits so it
+        # caches what's actually sent.
+        AnthropicPromptCachingMiddleware(),
         # Confirm before permanent actions.
         HumanInTheLoopMiddleware(
             {"skip_jobs": CONFIRM, "mark_submitted": CONFIRM, "remove_company": CONFIRM},

@@ -22,7 +22,7 @@ from get_jobs import (
     normalize,
     save_settings,
 )
-from utils.storage import OPEN_STATUSES, load_json, record_jobs, save_json
+from utils.storage import OPEN_STATUSES, load_json, record_jobs, record_run, save_json
 
 
 # How apply_to_jobs talks to him while a form is open, since that happens inside the tool.
@@ -164,6 +164,7 @@ def check_for_new_jobs() -> dict:
                 new.append(summarize(job.id, applications[job.id]))
 
     save_json(APPLICATIONS_FILE, applications)
+    record_run("check_for_new_jobs")
 
     totals = Counter(app["status"] for app in applications.values())
     totals["submitted"] = len(submitted)
@@ -175,7 +176,9 @@ def refresh_yc_startups() -> dict:
     boards, so their jobs get checked from now on. Takes several minutes; worth doing about once a week.
     Their jobs show up on the next check_for_new_jobs.
     """
-    return discover_yc_boards()
+    result = discover_yc_boards()
+    record_run("refresh_yc_startups")
+    return result
 
 
 def list_submitted(company: str | None = None, days: int | None = None, limit: int = 20) -> list[dict]:
