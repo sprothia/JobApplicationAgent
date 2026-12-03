@@ -7,12 +7,14 @@ Needs ANTHROPIC_API_KEY in .env.
 
 from datetime import datetime, timezone
 
+import anthropic
 from dotenv import load_dotenv
 from langchain.agents import create_agent
 from langchain.agents.middleware import (
     ClearToolUsesEdit,
     ContextEditingMiddleware,
     HumanInTheLoopMiddleware,
+    ModelRetryMiddleware,
     SummarizationMiddleware,
     ToolErrorMiddleware,
     dynamic_prompt,
@@ -96,6 +98,15 @@ def tool_error(exc: Exception, request) -> str:
     return f"{request.tool_call['name']} failed: {type(exc).__name__}: {str(exc)[:300]}"
 
 
+# Problems on Anthropic's side that go away on their own. Others (like a wrong API key) aren't retried.
+CLAUDE_BUSY = (
+    anthropic.APIConnectionError,  # network blip or timeout
+    anthropic.RateLimitError,
+    anthropic.OverloadedError,
+    anthropic.InternalServerError,
+    anthropic.ServiceUnavailableError,
+)
+
 CONFIRM = {"allowed_decisions": ["approve", "reject"], "description": describe}
 
 agent = create_agent(
@@ -104,6 +115,13 @@ agent = create_agent(
     checkpointer=InMemorySaver(),  # remembers earlier messages in this chat
     middleware=[
         prompt_with_status,  # system prompt + today's date and data freshness
+        # Retry when Claude is busy: wait 2s, 4s, 8s, then give up with a short message.
+        ModelRetryMiddleware(
+            max_retries=3,
+            retry_on=CLAUDE_BUSY,
+            initial_delay=2,
+            on_failure=lambda exc: f"Claude is busy right now ({type(exc).__name__}). Try again in a minute.",
+        ),
         # Keep chats short: once a chat gets long, condense older messages into a summary...
         SummarizationMiddleware(SUMMARY_MODEL, trigger=("tokens", 40_000), keep=("messages", 20)),
         # ...and blank out old tool results (big job lists), keeping the 3 most recent.

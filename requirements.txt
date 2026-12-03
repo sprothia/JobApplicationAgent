@@ -3,3 +3,4 @@ playwright
 langchain
 langchain-anthropic
 python-dotenv
+anthropic
