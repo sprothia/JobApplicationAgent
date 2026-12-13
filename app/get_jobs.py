@@ -45,22 +45,13 @@ def save_settings(settings: dict):
     save_json(SETTINGS_FILE, settings)
 
 
-# Boards that failed to load in the last get_jobs() run. Their jobs are missing from the results
-# but probably still posted, so check_for_new_jobs doesn't mark them closed.
-failed_boards: set[str] = set()
-
 PLATFORM_URLS = {"ashby": ASHBY_URL, "greenhouse": GREENHOUSE_URL}
 
 
 # Sources 1 and 2: a company's Greenhouse or Ashby job board.
 def fetch_board(platform: str, company: str, token: str) -> list[Job]:
-    try:
-        response = http_client.get(PLATFORM_URLS[platform].format(token=token))
-    except requests.RequestException as e:
-        reason = getattr(e.response, "status_code", None) or type(e).__name__
-        progress(f"Couldn't load {company}'s job board ({reason})")
-        failed_boards.add(token)
-        return []
+    """Every job on a company's board. Raises requests.RequestException if the board doesn't load."""
+    response = http_client.get(PLATFORM_URLS[platform].format(token=token))
 
     if platform == "greenhouse":
         return [
@@ -180,8 +171,8 @@ def is_startup_relevant(job: Job) -> bool:
     return is_relevant(job) or (has_role(job) and not is_excluded(job))
 
 
-def get_jobs() -> list[Job]:
-    failed_boards.clear()
+def get_jobs() -> tuple[list[Job], list[str]]:
+    """Every matching job on every tracked board right now, plus the boards that failed to load."""
     settings = load_settings()
     # (platform, company, board token, filter): hand-picked companies, then YC startups (source 3).
     boards = [(p, company, token, is_relevant) for p in ("greenhouse", "ashby") for company, token in settings[p].items()]
@@ -190,10 +181,25 @@ def get_jobs() -> list[Job]:
         progress("No YC startups saved yet; ask to look for new YC startups.")
     boards += [(b["platform"], b["company"], b["token"], is_startup_relevant) for b in yc_boards or []]
 
-    jobs = []
-    for i, (platform, company, token, keep) in enumerate(boards, 1):
-        progress(f"Checking job boards… {i}/{len(boards)}", counter=True)
-        jobs.extend(job for job in fetch_board(platform, company, token) if keep(job))
-    ignored = {name.lower() for name in settings["ignored_companies"]}
-    return [job for job in jobs if not is_outside_us(job) and job.company.lower() not in ignored]
+    def fetch(board) -> tuple[list[Job], str | None]:
+        """One board's matching jobs, or why it didn't load."""
+        platform, company, token, keep = board
+        try:
+            return [job for job in fetch_board(platform, company, token) if keep(job)], None
+        except (requests.RequestException, ValueError) as e:
+            reason = getattr(getattr(e, "response", None), "status_code", None) or type(e).__name__
+            return [], f"{company}'s job board ({reason})"
 
+    jobs, failed = [], []
+    # Several boards at once, so a check takes seconds. Kept low so Ashby doesn't rate-limit us.
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for i, (found, error) in enumerate(pool.map(fetch, boards), 1):
+            progress(f"Checking job boards… {i}/{len(boards)}", counter=True)
+            if error:
+                progress(f"Couldn't load {error}")
+                failed.append(error)
+            jobs.extend(found)
+
+    ignored = {name.lower() for name in settings["ignored_companies"]}
+    jobs = [job for job in jobs if not is_outside_us(job) and job.company.lower() not in ignored]
+    return jobs, failed

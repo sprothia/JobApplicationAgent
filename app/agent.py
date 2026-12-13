@@ -24,8 +24,8 @@ from langchain_anthropic.middleware import AnthropicPromptCachingMiddleware
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
-from config.constants import APPLICATIONS_FILE, LAST_RUN_FILE, ROOT
-from tools import TOOLS
+from config.constants import LAST_RUN_FILE, ROOT
+from tools import TOOLS, found_jobs
 from utils.storage import load_json
 
 load_dotenv(ROOT / ".env", override=True)  # .env wins over an old key set in the shell
@@ -40,21 +40,18 @@ top companies in top locations.
 Rules:
 - Only report jobs your tools return. Never make up jobs, companies, or details.
 - If fewer jobs match than he asked for, say how many there are. Don't pad the list.
-- Keep replies short: company, title, location, and status (ready = every question answered,
-  needs input = some questions left for him), plus the unanswered questions when relevant.
+- Keep replies short: a numbered list of company, title, location, and how long ago it was posted.
 - Jobs come only from the companies being tracked (hand-picked Greenhouse/Ashby companies and YC startups in SF).
-- search_open_jobs searches every open job he hasn't applied to or skipped, as of the last check. It's
-  instant. To look for postings newer than that, call check_for_new_jobs (takes 1-2 minutes). Use it
-  when he asks for new or latest jobs, or to "find" jobs and the saved ones don't cover it. Ask first if unsure.
-- refresh_yc_startups takes several minutes. Only run it when he asks to look for new YC startups.
-- To apply, find the job ids with search_open_jobs, then call apply_to_jobs once with all of them. It asks him
-  any missing questions itself. He always clicks Submit; never say you submitted anything.
-- skip_jobs and mark_submitted also take ids from search_open_jobs. Skips are permanent.
+- find_jobs always looks at the live job boards, so its results are the latest. It already leaves out jobs
+  he applied to or skipped. Use it for any request to find, look for, or show jobs.
+- To apply, call apply_to_jobs once with the ids of every job he picked from find_jobs results. It asks
+  him any missing questions itself. He always clicks Submit; never say you submitted anything.
+- skip_jobs and mark_submitted also take ids from find_jobs. If he says he already applied somewhere
+  ("I applied to Stripe"), find that company's jobs with find_jobs, then mark_submitted the ones he means.
 - skip_jobs, mark_submitted and remove_company ask him to confirm before they run, so don't ask him first.
+- refresh_yc_startups takes several minutes. Only run it when he asks to look for new YC startups.
 - If a tool fails, tell him briefly what went wrong. Don't retry the same call more than once.
-- The status below says when jobs were last checked. If he's looking for jobs and the last check was more
-  than 3 days ago (or never), say so in one line and offer to run check_for_new_jobs. If YC startups were
-  refreshed more than 7 days ago, mention it once per chat at most.
+- If YC startups were refreshed more than 7 days ago (see status below), mention it once per chat at most.
 """
 
 
@@ -69,12 +66,11 @@ def ago(when: str | None) -> str:
 
 @dynamic_prompt
 def prompt_with_status(request) -> str:
-    """The system prompt plus today's date and how fresh the job data is, rebuilt before every model call."""
+    """The system prompt plus today's date and when YC startups were refreshed, rebuilt before every model call."""
     runs = load_json(LAST_RUN_FILE, {})
     return SYSTEM_PROMPT + f"""
 Status:
 - Today is {datetime.now():%A, %B %-d, %Y}.
-- Jobs last checked: {ago(runs.get("check_for_new_jobs"))}.
 - YC startups last refreshed: {ago(runs.get("refresh_yc_startups"))}.
 """
 
@@ -84,9 +80,8 @@ def describe(call: dict, state, runtime) -> str:
     args = call["args"]
     if call["name"] == "remove_company":
         return f"Stop tracking {args['name']}"
-    applications = load_json(APPLICATIONS_FILE, {})
     jobs = [
-        f"{applications[i]['company']} · {applications[i]['title'].strip()}" if i in applications else i
+        f"{found_jobs[i].company} · {found_jobs[i].title.strip()}" if i in found_jobs else i
         for i in args.get("job_ids", [])
     ]
     action = "Skip" if call["name"] == "skip_jobs" else "Mark as submitted"
@@ -193,38 +188,33 @@ def confirm(pending: list) -> dict:
 
 
 HELP = """
-Job agent: finds new grad SWE, Forward Deployed and AI Engineering jobs at the companies you track
-(hand-picked Greenhouse/Ashby companies + YC startups in SF), and fills in the applications for you.
-Just type what you want in plain English. Things it can do, with example messages:
+Job agent: finds the latest new grad SWE, Forward Deployed and AI Engineering jobs at the companies you
+track (hand-picked Greenhouse/Ashby companies + YC startups in SF), and fills in the applications for you.
+Just type what you want in plain English:
 
-  Find jobs
-    search_open_jobs      "show me 10 forward deployed jobs in SF"
+  Find jobs (always live from the job boards, about 10 seconds; leaves out what you applied to or skipped)
+    find_jobs             "find me the latest forward deployed jobs in SF"
                           "AI engineer jobs posted this week, no remote"
-                          "what's ready to apply to at OpenAI?"
-                          Instant. Searches jobs saved by the last check (role, company, location,
-                          date, ready / needs input, new only).
-    check_for_new_jobs    "check for new jobs"
-                          Goes to every job board for new postings and closes taken-down ones. 1-2 min.
+                          "anything new at OpenAI?"
 
   Apply
-    apply_to_jobs         "apply to the first two"   "apply to the Middesk job"
+    apply_to_jobs         "apply to 1 and 3"   "apply to the Middesk job"
                           Opens each form in a browser and fills it in. Asks you here about anything
                           your profile can't answer. You review and click Submit yourself, then type
                           y (submitted), s (skip) or q (stop).
 
   Keep track
-    skip_jobs             "skip the Harper job"       permanent, asks you to confirm
-    mark_submitted        "I applied to Vori on their site"   asks you to confirm
+    skip_jobs             "skip the Harper job"               never shows it again; asks to confirm
+    mark_submitted        "I already applied to Stripe"       hides jobs you applied to elsewhere; asks to confirm
     list_submitted        "what have I applied to this week?"
 
   Companies
     list_companies        "which companies am I tracking?"
     add_company           "start tracking Notion"
-    remove_company        "stop tracking Lyft"        asks you to confirm
-    refresh_yc_startups   "look for new YC startups"  several minutes, about once a week
+    remove_company        "stop tracking Lyft"                asks to confirm
+    refresh_yc_startups   "look for new YC startups"          several minutes, about once a week
 
-Tips: run "check for new jobs" every few days, then search. You can refer back to earlier results
-("skip the second one"). Type help to see this again, q to quit.
+Type help to see this again, q to quit.
 """
 
 

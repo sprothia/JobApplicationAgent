@@ -2,28 +2,26 @@
 
 import re
 import time
-from collections import Counter
 from datetime import datetime, timedelta, timezone
 
 import requests
 
 from answers import prepare
 from browser import fill_jobs
-from config.constants import APPLICATIONS_FILE, PROFILE_FILE, SUBMITTED_FILE, YC_BOARDS_FILE
+from config.constants import PROFILE_FILE, SUBMITTED_FILE, YC_BOARDS_FILE
 from forms import fetch_ashby_questions, fetch_questions
 from get_jobs import (
     PLATFORM_URLS,
+    Job,
     board_jobs,
     discover_yc_boards,
-    failed_boards,
     get_jobs,
     load_settings,
     mentions_any,
     normalize,
     save_settings,
 )
-from utils.progress import progress
-from utils.storage import OPEN_STATUSES, load_json, record_jobs, record_run, save_json
+from utils.storage import done_ids, load_json, record_jobs, record_run
 
 
 # How apply_to_jobs talks to him while a form is open, since that happens inside the tool.
@@ -36,17 +34,21 @@ def tell_in_chat(message: str):
     print("\nAgent: " + message.strip())
 
 
-def summarize(job_id: str, app: dict) -> dict:
-    """The parts of a job the agent needs (applications.json also holds every form answer)."""
+# Every job find_jobs has seen this chat, by id, so apply_to_jobs, skip_jobs and mark_submitted can
+# use the ids it returned. Nothing is saved between chats: every find starts from the live job boards.
+found_jobs: dict[str, Job] = {}
+last_fetch = {"time": 0.0, "failed": [], "ids": set()}
+REUSE_MINUTES = 10  # a follow-up search this soon after a fetch reuses it instead of waiting again
+
+
+def details(job: Job) -> dict:
+    """What gets saved about a job he applied to or skipped."""
     return {
-        "id": job_id,
-        "company": app["company"],
-        "title": app["title"].strip(),
-        "location": app["location"],
-        "status": app["status"],
-        "unanswered": app["unanswered"],
-        "posted_date": app.get("posted_date", ""),
-        "url": app["url"],
+        "company": job.company,
+        "title": job.title.strip(),
+        "location": job.location,
+        "url": job.url,
+        "posted_date": job.posted_date,
     }
 
 
@@ -59,127 +61,106 @@ def posted_since(posted_date: str, days: int) -> bool:
     return posted >= datetime.now(timezone.utc) - timedelta(days=days)
 
 
-def search_open_jobs(
+def find_jobs(
     role: str | None = None,
     company: str | None = None,
-    status: str | None = None,
-    only_new: bool = False,
     locations: list[str] | None = None,
     exclude_locations: list[str] | None = None,
     posted_within_days: int | None = None,
     limit: int = 10,
-) -> list[dict]:
-    """Search all open jobs he hasn't applied to or skipped yet, as of the last check_for_new_jobs (saved in
-    applications.json). Instant. Doesn't look for postings newer than that check. Newest first.
+) -> dict:
+    """Find open jobs at every tracked company, live from their job boards right now. Takes about
+    10 seconds; another search within 10 minutes reuses those results instantly. Leaves out jobs he
+    has applied to or skipped. Newest first.
 
     role: text the title must contain, e.g. "forward deployed" (case-insensitive).
     company: company name, e.g. "OpenAI" (case-insensitive).
-    status: "ready" (every question answered) or "needs_input" (some left for him).
-    only_new: only jobs that were new in the latest check_for_new_jobs.
     locations: keep jobs whose location mentions any of these. Locations are written many ways, so pass
         every spelling, e.g. ["San Francisco", "SF"] or ["New York", "NYC", "NY"], or ["Remote"].
     exclude_locations: drop jobs whose location mentions any of these (same spelling advice).
-    posted_within_days: only jobs posted in the last this many days, e.g. 7 for this week. Jobs with
-        no saved posting date are left out when this is set.
+    posted_within_days: only jobs posted in the last this many days, e.g. 7 for this week.
+
+    Returns the jobs (with ids for apply_to_jobs), how many matched in total, and boards that failed to load.
     """
+    if time.time() - last_fetch["time"] > REUSE_MINUTES * 60:
+        jobs, failed = get_jobs()
+        found_jobs.update({job.id: job for job in jobs})
+        last_fetch.update(time=time.time(), failed=failed, ids={job.id for job in jobs})
+
+    done = done_ids()
     matches = []
-    for job_id, app in load_json(APPLICATIONS_FILE, {}).items():
-        if app["status"] not in OPEN_STATUSES:
+    for job in (found_jobs[i] for i in last_fetch["ids"]):
+        if job.id in done:
             continue
-        if role and role.lower() not in app["title"].lower():
+        if role and role.lower() not in job.title.lower():
             continue
-        if company and company.lower() != app["company"].lower():
+        if company and company.lower() != job.company.lower():
             continue
-        if status and app["status"] != status:
+        if locations and not mentions_any(job.location, locations):
             continue
-        if only_new and not app.get("new"):
+        if exclude_locations and mentions_any(job.location, exclude_locations):
             continue
-        if locations and not mentions_any(app["location"], locations):
+        if posted_within_days and not posted_since(job.posted_date, posted_within_days):
             continue
-        if exclude_locations and mentions_any(app["location"], exclude_locations):
-            continue
-        if posted_within_days and not posted_since(app.get("posted_date", ""), posted_within_days):
-            continue
-        matches.append(summarize(job_id, app))
+        matches.append({"id": job.id, **details(job), "posted_date": job.posted_date[:10]})
 
-    # ISO dates sort correctly as text. Jobs without a date go last.
-    matches.sort(key=lambda job: job["posted_date"], reverse=True)
-    return matches[:limit]
+    matches.sort(key=lambda job: job["posted_date"], reverse=True)  # ISO dates sort as text; undated last
+    return {"jobs": matches[:limit], "total_matching": len(matches), "boards_failed": last_fetch["failed"]}
 
 
-def board_of(app: dict) -> str:
-    """The job's board name (older entries don't store it, so read it from the URL)."""
-    if app.get("board_token"):
-        return app["board_token"]
-    match = re.search(r"for=([^&]+)|jobs\.ashbyhq\.com/([^/]+)/", app["url"])
-    return (match.group(1) or match.group(2)) if match else ""
+def apply_to_jobs(job_ids: list[str]) -> list[dict]:
+    """Apply to jobs by id (ids come from find_jobs). For each job this downloads its application form,
+    opens it in a browser, fills in everything from his profile, asks him any question the profile can't
+    answer, and waits while he reviews and clicks Submit himself. Asking happens inside this tool, so
+    don't ask him the questions beforehand.
 
-
-def check_for_new_jobs() -> dict:
-    """Go to every tracked company's job board, find postings that are new since the last check, save them,
-    and prepare their answers. Takes 1-2 minutes.
-
-    Returns the totals per status, the jobs new since the last check, the jobs taken down since
-    then, job boards that failed to load, and jobs whose form failed to download (both retried next check).
+    Returns each job's result: "submitted", "skipped", "not done" (he stopped before it), or why it couldn't open.
     """
     profile = load_json(PROFILE_FILE, None)
-    applications = load_json(APPLICATIONS_FILE, {})
-    submitted = load_json(SUBMITTED_FILE, {})
-    posted = get_jobs()
-    jobs = [
-        job
-        for job in posted
-        if job.id not in submitted
-        and applications.get(job.id, {}).get("status") != "skipped"  # skips are permanent
-    ]
-
-    # Jobs no longer posted are closed, unless their board just failed to load this run.
-    posted_ids = {job.id for job in posted}
-    closed = []
-    for job_id, app in applications.items():
-        if app["status"] in OPEN_STATUSES and job_id not in posted_ids and board_of(app) not in failed_boards:
-            app["status"] = "closed"
-            closed.append({"company": app["company"], "title": app["title"].strip()})
-
-    for app in applications.values():
-        app.pop("new", None)  # "new" only marks jobs first seen in the latest check
-    new, failed_forms = [], []
-    to_download = sum(1 for job in jobs if not applications.get(job.id, {}).get("questions"))
-    downloaded = 0
-
-    for job in jobs:
-        # Forms don't change, so download each one once and reuse it. Answers are still
-        # recomputed every check, so profile changes apply.
-        questions = applications.get(job.id, {}).get("questions")
+    done = done_ids()
+    prepared, problems = {}, []
+    for job_id in job_ids:
+        job = found_jobs.get(job_id)
+        if not job:
+            problems.append({"id": job_id, "result": "unknown id; run find_jobs first"})
+            continue
+        if job_id in done:
+            problems.append({"id": job_id, "result": "already applied to or skipped"})
+            continue
+        try:
+            questions = fetch_ashby_questions(job) if job.source == "ashby" else fetch_questions(job)
+        except requests.RequestException as e:
+            problems.append({"id": job_id, "result": f"couldn't download the application form ({type(e).__name__})"})
+            continue
         if not questions:
-            downloaded += 1
-            progress(f"Downloading application forms for new jobs… {downloaded}/{to_download}", counter=True)
-            try:
-                questions = fetch_ashby_questions(job) if job.source == "ashby" else fetch_questions(job)
-            except requests.RequestException:
-                failed_forms.append(f"{job.company} - {job.title}")
-                continue
-            if job.source == "ashby":
-                time.sleep(1)  # Ashby rate-limits its form requests
-        if questions:  # no questions means the posting was taken down
-            is_new = job.id not in applications
-            applications[job.id] = prepare(job, profile, questions)
-            if is_new:
-                applications[job.id]["new"] = True
-                new.append(summarize(job.id, applications[job.id]))
+            problems.append({"id": job_id, "result": "the posting was taken down"})
+            continue
+        prepared[job_id] = prepare(job, profile, questions)
+    return (fill_jobs(profile, prepared, ask_in_chat, tell_in_chat) if prepared else []) + problems
 
-    save_json(APPLICATIONS_FILE, applications)
-    record_run("check_for_new_jobs")
 
-    totals = Counter(app["status"] for app in applications.values())
-    totals["submitted"] = len(submitted)
-    return {"totals": dict(totals), "new": new, "closed": closed, "failed_boards": sorted(failed_boards), "failed_forms": failed_forms}
+def mark_jobs(job_ids: list[str], status: str, message: str) -> str:
+    known = {job_id: details(found_jobs[job_id]) for job_id in job_ids if job_id in found_jobs}
+    record_jobs(known, status)
+    unknown = sorted(set(job_ids) - set(known))
+    return message.format(len(known)) + (f" Unknown ids (run find_jobs first): {unknown}" if unknown else "")
+
+
+def skip_jobs(job_ids: list[str]) -> str:
+    """Skip jobs by id (ids come from find_jobs). Skips are permanent: they never show up again."""
+    return mark_jobs(job_ids, "skipped", "Skipped {} job(s).")
+
+
+def mark_submitted(job_ids: list[str]) -> str:
+    """Record jobs as applied to, for jobs he applied to some other way (e.g. on the company's site), so
+    they stop showing up. Ids come from find_jobs."""
+    return mark_jobs(job_ids, "submitted", "Marked {} job(s) as submitted.")
 
 
 def refresh_yc_startups() -> dict:
     """Look through the YC directory for SF startups that are hiring and find their Greenhouse/Ashby job
     boards, so their jobs get checked from now on. Takes several minutes; worth doing about once a week.
-    Their jobs show up on the next check_for_new_jobs.
+    Their jobs show up in the next find_jobs.
     """
     result = discover_yc_boards()
     record_run("refresh_yc_startups")
@@ -211,39 +192,6 @@ def list_submitted(company: str | None = None, days: int | None = None, limit: i
     return matches[:limit]
 
 
-def apply_to_jobs(job_ids: list[str]) -> list[dict]:
-    """Apply to open jobs by id (ids come from search_open_jobs). For each job this opens the form in a
-    browser, fills in everything from his profile, asks him any question the profile can't answer, and
-    waits while he reviews and clicks Submit himself. Asking happens inside this tool, so don't ask
-    him the questions beforehand.
-
-    Returns each job's result: "submitted", "skipped", or "not done" (he stopped before it).
-    """
-    applications = load_json(APPLICATIONS_FILE, {})
-    open_ids = [job_id for job_id in job_ids if applications.get(job_id, {}).get("status") in OPEN_STATUSES]
-    results = fill_jobs(load_json(PROFILE_FILE, None), open_ids, ask_in_chat, tell_in_chat) if open_ids else []
-    results += [{"id": job_id, "result": "not an open job id"} for job_id in job_ids if job_id not in open_ids]
-    return results
-
-
-def mark_jobs(job_ids: list[str], status: str, message: str) -> str:
-    marked = record_jobs(job_ids, status)
-    not_open = sorted(set(job_ids) - set(marked))
-    return message.format(len(marked)) + (f" Not open job ids: {not_open}" if not_open else "")
-
-
-def skip_jobs(job_ids: list[str]) -> str:
-    """Skip open jobs by id (ids come from search_open_jobs). Skips are permanent: they never come back,
-    even on later checks. Confirm with him first if he named jobs loosely (e.g. "skip all of Lyft")."""
-    return mark_jobs(job_ids, "skipped", "Skipped {} job(s).")
-
-
-def mark_submitted(job_ids: list[str]) -> str:
-    """Record open jobs as applied to, for jobs he applied to some other way (e.g. on the company's site).
-    Ids come from search_open_jobs. They move to his submitted list."""
-    return mark_jobs(job_ids, "submitted", "Marked {} job(s) as submitted.")
-
-
 def list_companies() -> dict:
     """The companies being tracked: hand-picked ones by platform, how many YC startups, and ignored ones."""
     settings = load_settings()
@@ -258,8 +206,8 @@ def list_companies() -> dict:
 def add_company(name: str, board_token: str | None = None) -> str:
     """Start tracking a company. Finds its Greenhouse or Ashby job board by trying board names made from
     the company name, or uses board_token if given (the name in its board URL, e.g. "openai" in
-    jobs.ashbyhq.com/openai). Only Greenhouse and Ashby are supported. New jobs show up on the next
-    check_for_new_jobs.
+    jobs.ashbyhq.com/openai). Only Greenhouse and Ashby are supported. Its jobs show up in the next
+    find_jobs.
     """
     settings = load_settings()
     dashed = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
@@ -276,8 +224,8 @@ def add_company(name: str, board_token: str | None = None) -> str:
 
 
 def remove_company(name: str) -> str:
-    """Stop tracking a company, hand-picked or YC startup. Its open jobs get marked closed on the next
-    check_for_new_jobs. add_company undoes this."""
+    """Stop tracking a company, hand-picked or YC startup, so its jobs stop showing up in find_jobs.
+    add_company undoes this."""
     settings = load_settings()
     removed = [
         platform for platform in PLATFORM_URLS
@@ -291,8 +239,7 @@ def remove_company(name: str) -> str:
 
 # Every tool the agent can use (agent.py hands these to Claude).
 TOOLS = [
-    search_open_jobs,
-    check_for_new_jobs,
+    find_jobs,
     apply_to_jobs,
     skip_jobs,
     mark_submitted,

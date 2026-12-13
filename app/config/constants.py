@@ -2,13 +2,13 @@ from pathlib import Path
 
 # Where files live. Paths are absolute so scripts work from any folder.
 ROOT = Path(__file__).resolve().parent.parent.parent
-DATA_DIR = ROOT / "data"  # job status (gitignored)
+DATA_DIR = ROOT / "data"  # what you've applied to or skipped (gitignored)
 PROFILE_DIR = ROOT / "profile"  # your info and resume (gitignored)
 PROFILE_FILE = PROFILE_DIR / "profile.json"
-APPLICATIONS_FILE = DATA_DIR / "applications.json"  # jobs still to apply to
 SUBMITTED_FILE = DATA_DIR / "submitted.json"  # jobs you've applied to
+SKIPPED_FILE = DATA_DIR / "skipped.json"  # jobs you never want to see again
 YC_BOARDS_FILE = DATA_DIR / "yc_boards.json"  # YC startups' job boards
-LAST_RUN_FILE = DATA_DIR / "last_run.json"  # when the slow tools last ran, so the agent can say how fresh the data is
+LAST_RUN_FILE = DATA_DIR / "last_run.json"  # when YC startups were last refreshed
 
 # Companies to track live in SETTINGS_FILE so the agent can change them by chat:
 #   {"greenhouse": {name: board token}, "ashby": {name: board token}, "ignored_companies": [names]}

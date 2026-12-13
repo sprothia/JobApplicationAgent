@@ -8,9 +8,8 @@ from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import Page, sync_playwright
 
 from answers import pick_option, remember_answer, resume_file
-from config.constants import APPLICATIONS_FILE
 from forms import BROWSER_ONLY_TYPES, fillable
-from utils.storage import load_json, record_jobs
+from utils.storage import record_jobs
 
 
 def field_locator(page: Page, name: str):
@@ -231,13 +230,13 @@ def ask_user(page: Page, app: dict, profile: dict, is_ashby: bool, ask, tell) ->
     return left
 
 
-def fill_jobs(profile: dict, job_ids: list[str], ask, tell) -> list[dict]:
+def fill_jobs(profile: dict, prepared: dict[str, dict], ask, tell) -> list[dict]:
     """Open each job's form in a browser, fill it in, and ask about anything left blank.
+    prepared maps job ids to their answered forms (answers.prepare).
     The user clicks Submit, then answers y (submitted), s (skip) or q (stop).
     ask shows a question and returns the reply; tell shows a message (the agent does both in chat).
     Returns what happened to each job: "submitted", "skipped", or "not done" (stopped before it)."""
-    applications = load_json(APPLICATIONS_FILE, {})
-    todo = [(job_id, applications[job_id]) for job_id in job_ids]
+    todo = list(prepared.items())
     results = [{"company": app["company"], "title": app["title"].strip(), "result": "not done"} for _, app in todo]
 
     with sync_playwright() as p:
@@ -279,7 +278,7 @@ def fill_jobs(profile: dict, job_ids: list[str], ask, tell) -> list[dict]:
             if choice == "q":
                 return results
             results[i - 1]["result"] = "submitted" if choice == "y" else "skipped"
-            record_jobs([job_id], results[i - 1]["result"])  # saved after every job, so stopping never loses progress
+            record_jobs({job_id: app}, results[i - 1]["result"])  # saved after every job, so stopping never loses progress
             try:
                 page.close()
             except PlaywrightError:
