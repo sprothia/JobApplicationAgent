@@ -73,6 +73,11 @@ def find_jobs(
     10 seconds; another search within 10 minutes reuses those results instantly. Leaves out jobs he
     has applied to or skipped. Newest first.
 
+    Only entry-level jobs are included: at hand-picked companies the title must say new grad, early career,
+    university or entry level; at YC startups any SWE/FDE/AI role that isn't senior, staff, lead, manager or
+    intern. So a company with open roles can still return none (e.g. "Software Engineer, Backend" at a
+    hand-picked company is left out). If that happens, say the company has no new grad roles right now.
+
     role: text the title must contain, e.g. "forward deployed" (case-insensitive).
     company: company name, e.g. "OpenAI" (case-insensitive).
     locations: keep jobs whose location mentions any of these. Locations are written many ways, so pass
