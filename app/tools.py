@@ -22,6 +22,7 @@ from get_jobs import (
     normalize,
     save_settings,
 )
+from utils.progress import progress
 from utils.storage import OPEN_STATUSES, load_json, record_jobs, record_run, save_json
 
 
@@ -143,12 +144,16 @@ def check_for_new_jobs() -> dict:
     for app in applications.values():
         app.pop("new", None)  # "new" only marks jobs first seen in the latest check
     new, failed_forms = [], []
+    to_download = sum(1 for job in jobs if not applications.get(job.id, {}).get("questions"))
+    downloaded = 0
 
     for job in jobs:
         # Forms don't change, so download each one once and reuse it. Answers are still
         # recomputed every check, so profile changes apply.
         questions = applications.get(job.id, {}).get("questions")
         if not questions:
+            downloaded += 1
+            progress(f"Downloading application forms for new jobs… {downloaded}/{to_download}", counter=True)
             try:
                 questions = fetch_ashby_questions(job) if job.source == "ashby" else fetch_questions(job)
             except requests.RequestException:

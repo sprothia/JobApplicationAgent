@@ -7,6 +7,7 @@ from urllib.parse import urlparse
 
 import requests
 from utils import http_client
+from utils.progress import progress
 from utils.storage import load_json, save_json
 from config.constants import (
     ASHBY_URL,
@@ -56,7 +57,8 @@ def fetch_board(platform: str, company: str, token: str) -> list[Job]:
     try:
         response = http_client.get(PLATFORM_URLS[platform].format(token=token))
     except requests.RequestException as e:
-        print(f"Warning: failed to fetch {company} ({token}): {e}")
+        reason = getattr(e.response, "status_code", None) or type(e).__name__
+        progress(f"Couldn't load {company}'s job board ({reason})")
         failed_boards.add(token)
         return []
 
@@ -75,14 +77,6 @@ def fetch_board(platform: str, company: str, token: str) -> list[Job]:
 
 # Source 3: YC startups in SF. Their boards are on Greenhouse or Ashby too, but we don't know
 # their board names, so discover_yc_boards() finds them once and saves them to YC_BOARDS_FILE.
-def fetch_yc() -> list[Job]:
-    boards = load_json(YC_BOARDS_FILE, None)
-    if boards is None:
-        print(f"Warning: {YC_BOARDS_FILE} not found; ask the agent to refresh YC startups")
-        return []
-    return [job for board in boards for job in fetch_board(board["platform"], board["company"], board["token"])]
-
-
 def normalize(text: str) -> str:
     return re.sub(r"[^a-z0-9]", "", text.lower())
 
@@ -127,6 +121,7 @@ def discover_yc_boards() -> dict:
     """Find the job boards of hiring YC startups in SF and save them to YC_BOARDS_FILE. Takes a few minutes."""
     settings = load_settings()
     already_tracked = {*settings["greenhouse"].values(), *settings["ashby"].values()}
+    progress("Loading the YC directory…")
     companies = [
         c
         for c in http_client.get(YC_URL, timeout=60).json()
@@ -137,7 +132,11 @@ def discover_yc_boards() -> dict:
 
     # Kept low so Ashby doesn't rate-limit us.
     with ThreadPoolExecutor(max_workers=6) as pool:
-        found = [b for b in pool.map(find_board, companies) if b]
+        found = []
+        for i, board in enumerate(pool.map(find_board, companies), 1):
+            progress(f"Looking for YC startups' job boards… {i}/{len(companies)}", counter=True)
+            if board:
+                found.append(board)
     # Two YC companies can share a name (e.g. "Conduit") and match the same board; keep it once.
     boards = list({(b["platform"], b["token"]): b for b in found}.values())
 
@@ -184,11 +183,17 @@ def is_startup_relevant(job: Job) -> bool:
 def get_jobs() -> list[Job]:
     failed_boards.clear()
     settings = load_settings()
+    # (platform, company, board token, filter): hand-picked companies, then YC startups (source 3).
+    boards = [(p, company, token, is_relevant) for p in ("greenhouse", "ashby") for company, token in settings[p].items()]
+    yc_boards = load_json(YC_BOARDS_FILE, None)
+    if yc_boards is None:
+        progress("No YC startups saved yet; ask to look for new YC startups.")
+    boards += [(b["platform"], b["company"], b["token"], is_startup_relevant) for b in yc_boards or []]
+
     jobs = []
-    for platform in ("greenhouse", "ashby"):
-        for company, token in settings[platform].items():
-            jobs.extend(job for job in fetch_board(platform, company, token) if is_relevant(job))
-    jobs.extend(job for job in fetch_yc() if is_startup_relevant(job))
+    for i, (platform, company, token, keep) in enumerate(boards, 1):
+        progress(f"Checking job boards… {i}/{len(boards)}", counter=True)
+        jobs.extend(job for job in fetch_board(platform, company, token) if keep(job))
     ignored = {name.lower() for name in settings["ignored_companies"]}
     return [job for job in jobs if not is_outside_us(job) and job.company.lower() not in ignored]
 

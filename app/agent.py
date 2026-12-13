@@ -141,16 +141,44 @@ agent = create_agent(
 )
 
 
+counter_line = ""  # the counter on screen (e.g. "Checking job boards… 40/289"), updated in place
+
+
+def show_progress(text: str, counter: bool):
+    """Progress from a tool. A counter updates in place on the bottom line; other messages print above it."""
+    global counter_line
+    if counter:
+        if counter_line and counter_line.split("…")[0] != text.split("…")[0]:
+            print()  # a different counter: keep the finished one's final count on its own line
+        counter_line = text
+        print(f"\r\033[K{text}", end="", flush=True)  # \r goes back to the line start, \033[K clears it
+    else:
+        print(f"\r\033[K{text}\n{counter_line}", end="", flush=True)
+
+
+def show(text: str):
+    """Print a line, first finishing any counter so its final count stays on screen."""
+    global counter_line
+    if counter_line:
+        print()
+        counter_line = ""
+    print(text, flush=True)
+
+
 def run(message, config) -> list:
     """Send a message (or confirmation answers) and print progress live. Returns confirmations waiting on him."""
-    for update in agent.stream(message, config, stream_mode="updates"):
+    # "updates": each step the agent takes. "custom": progress the tools report while they run.
+    for mode, update in agent.stream(message, config, stream_mode=["updates", "custom"]):
+        if mode == "custom":
+            show_progress(f"    {update['text']}", update["counter"])
+            continue
         if "__interrupt__" in update:
             return update["__interrupt__"]
         for msg in (update.get("model") or {}).get("messages", []):
             for call in msg.tool_calls:  # shown as soon as the agent decides, before the tool runs
-                print(f"  → {call['name']}({', '.join(f'{k}={v!r}' for k, v in call['args'].items())})", flush=True)
+                show(f"  → {call['name']}({', '.join(f'{k}={v!r}' for k, v in call['args'].items())})")
             if msg.text and not msg.tool_calls:
-                print(f"\nAgent: {msg.text}\n")
+                show(f"\nAgent: {msg.text}\n")
     return []
 
 
